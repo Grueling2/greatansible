@@ -1,5 +1,5 @@
 ---
-- name: Backup monitoring, semaphore, and datapipeline directories to TrueNAS
+- name: Backup monitoring, semaphore, and valheim_bot directories to TrueNAS
   hosts: "{{ target }}"
   become: yes
 
@@ -8,7 +8,7 @@
     timestamp: "{{ lookup('pipe', 'date +%F-%H%M') }}"
     monitoring_backup: "monitoring-backup-{{ timestamp }}.tar.gz"
     semaphore_backup: "semaphore-backup-{{ timestamp }}.tar.gz"
-    datapipeline_backup: "datapipeline-backup-{{ timestamp }}.tar.gz"
+    valheim_bot_backup: "valheim-bot-backup-{{ timestamp }}.tar.gz"
 
   tasks:
 
@@ -33,8 +33,17 @@
         chdir: "/tmp"
       failed_when: false
 
+    - name: Backup /opt/valheim_bot to TrueNAS
+      command: >
+        tar -czvf {{ backup_dir }}/{{ valheim_bot_backup }}
+        /opt/valheim_bot
+      args:
+        chdir: "/tmp"
+      failed_when: false
+
     - name: Show backup file locations
       debug:
         msg:
           - "Monitoring backup stored at: {{ backup_dir }}/{{ monitoring_backup }}"
           - "Semaphore backup stored at: {{ backup_dir }}/{{ semaphore_backup }}"
+          - "Valheim Bot backup stored at: {{ backup_dir }}/{{ valheim_bot_backup }}"
