@@ -22,7 +22,7 @@
         group: root
         mode: "0755"
 
-    - name: Query SteamCMD for latest Valheim version
+    - name: Query SteamCMD for latest Valheim version information
       command: >
         {{ valheim_steamcmd_path }}
         +login {{ valheim_steam_user }}
@@ -31,10 +31,18 @@
       register: steamcmd_info
       changed_when: false
 
-    - name: Extract latest buildid from SteamCMD output
+    - name: Extract latest available buildid from SteamCMD output
       set_fact:
-        valheim_latest_buildid: "{{ (steamcmd_info.stdout | regex_findall('buildid\"\\s*\"([0-9]+)\"'))[0] }}"
-
+        valheim_latest_buildid: >-
+          {{
+            (
+              steamcmd_info.stdout
+              | regex_findall('buildid"\s*"([0-9]+)"')
+              | map('int')
+              | max
+            )
+            | string
+          }}
 
     - name: Read installed Valheim manifest
       slurp:
@@ -43,13 +51,19 @@
 
     - name: Extract installed buildid from manifest
       set_fact:
-        valheim_installed_buildid: "{{ (manifest_raw.content | b64decode | regex_findall('buildid\"\\s*\"([0-9]+)\"'))[0] }}"
+        valheim_installed_buildid: >-
+          {{
+            (
+              manifest_raw.content
+              | b64decode
+              | regex_findall('buildid"\s*"([0-9]+)"')
+            )[0]
+          }}
 
-
-    - name: Determine version match (1 = up to date, 0 = update needed)
+    - name: Determine whether Valheim is outdated
       set_fact:
-        valheim_version_match: >-
-          {{ 1 if valheim_latest_buildid == valheim_installed_buildid else 0 }}
+        valheim_outdated: >-
+          {{ valheim_latest_buildid != valheim_installed_buildid }}
 
     - name: Write Prometheus metric file
       copy:
@@ -58,7 +72,8 @@
         group: root
         mode: "0644"
         content: |
-          valheim_version_match {{ valheim_version_match }}
+          valheim_outdated {{ 1 if (valheim_outdated | bool) else 0 }}
+          valheim_version_match {{ 0 if (valheim_outdated | bool) else 1 }}
           valheim_latest_buildid {{ valheim_latest_buildid }}
           valheim_installed_buildid {{ valheim_installed_buildid }}
 
@@ -81,16 +96,13 @@
                 Valheim requires a manual update.
 
                 To update:
-                1. Log in to the Semaphore UI.
-                2. Go to Task Templates.
+                1. Log in to Semaphore.
+                2. Open Task Templates.
                 3. Run: "Valheim Manual App Update and Resolve Alert".
-
-                This will update the server, write new version info,
-                and automatically resolve this alert once complete.
             startsAt: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}"
         headers:
           Content-Type: "application/json"
-      when: valheim_version_match == 0
+      when: valheim_outdated | bool
 
     - name: Resolve Valheim outdated alert if up to date
       uri:
@@ -106,4 +118,4 @@
             endsAt: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}"
         headers:
           Content-Type: "application/json"
-      when: valheim_version_match == 1
+      when: not (valheim_outdated | bool)
