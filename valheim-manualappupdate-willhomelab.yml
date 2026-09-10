@@ -11,22 +11,32 @@
     valheim_app_id: 896660
     valheim_metric_file: "{{ valheim_metric_dir }}/valheim_version.prom"
     valheim_steam_user: anonymous
+    valheim_install_dir: /home/steam/valheim_server
 
   tasks:
 
     - name: Query SteamCMD for latest Valheim version
       command: >
-        /usr/games/steamcmd
+        /home/steam/steamcmd/steamcmd.sh
         +login {{ valheim_steam_user }}
         +app_info_print {{ valheim_app_id }}
         +quit
+      become_user: steam
       register: steamcmd_info
       changed_when: false
 
     - name: Extract latest buildid from SteamCMD output
       set_fact:
-        valheim_latest_buildid: "{{ (steamcmd_info.stdout | regex_findall('buildid\"\\s*\"([0-9]+)\"'))[0] }}"
-
+        valheim_latest_buildid: >-
+          {{
+            (
+              steamcmd_info.stdout
+              | regex_findall('buildid"\s*"([0-9]+)"')
+              | map('int')
+              | max
+            )
+            | string
+          }}
 
     - name: Read installed Valheim manifest
       slurp:
@@ -35,44 +45,63 @@
 
     - name: Extract installed buildid from manifest
       set_fact:
-        valheim_installed_buildid: "{{ (manifest_raw.content | b64decode | regex_findall('buildid\"\\s*\"([0-9]+)\"'))[0] }}"
-
+        valheim_installed_buildid: >-
+          {{
+            (
+              manifest_raw.content
+              | b64decode
+              | regex_findall('buildid"\s*"([0-9]+)"')
+            )[0]
+          }}
 
     - name: Determine if Valheim is outdated
       set_fact:
-        valheim_needs_update: "{{ valheim_latest_buildid != valheim_installed_buildid }}"
-
-
-    - name: Update SteamCMD itself
-      command: >
-        /usr/games/steamcmd
-        +login {{ valheim_steam_user }}
-        +quit
-      register: steamcmd_update
-      changed_when: false
-
+        valheim_needs_update: >-
+          {{ valheim_latest_buildid != valheim_installed_buildid }}
 
     - name: Stop Valheim server before update
       systemd:
         name: valheim
         state: stopped
-      when: valheim_needs_update
+      when: valheim_needs_update | bool
 
     - name: Update Valheim Dedicated Server
       command: >
-        /usr/games/steamcmd
+        /home/steam/steamcmd/steamcmd.sh
+        +force_install_dir {{ valheim_install_dir }}
         +login {{ valheim_steam_user }}
         +app_update {{ valheim_app_id }} validate
         +quit
+      become_user: steam
       register: valheim_update
-      when: valheim_needs_update
+      when: valheim_needs_update | bool
 
     - name: Start Valheim server after update
       systemd:
         name: valheim
         state: started
-      when: valheim_needs_update
+      when: valheim_needs_update | bool
 
+    - name: Read updated Valheim manifest
+      slurp:
+        path: "{{ valheim_manifest_path }}"
+      register: updated_manifest_raw
+
+    - name: Extract updated installed buildid
+      set_fact:
+        valheim_installed_buildid: >-
+          {{
+            (
+              updated_manifest_raw.content
+              | b64decode
+              | regex_findall('buildid"\s*"([0-9]+)"')
+            )[0]
+          }}
+
+    - name: Determine final update status
+      set_fact:
+        valheim_outdated: >-
+          {{ valheim_latest_buildid != valheim_installed_buildid }}
 
     - name: Ensure Prometheus metric directory exists
       file:
@@ -89,10 +118,24 @@
         group: root
         mode: "0644"
         content: |
-          valheim_version_match {{ 1 if not valheim_needs_update else 0 }}
+          valheim_outdated {{ 1 if (valheim_outdated | bool) else 0 }}
+          valheim_version_match {{ 0 if (valheim_outdated | bool) else 1 }}
           valheim_latest_buildid {{ valheim_latest_buildid }}
           valheim_installed_buildid {{ valheim_installed_buildid }}
 
+    - name: Fetch active Valheim outdated alert from Alertmanager
+      uri:
+        url: "{{ alertmanager_url }}/api/v2/alerts?filter=alertname=ValheimOutdated&filter=instance={{ inventory_hostname }}"
+        return_content: yes
+      register: active_alert
+      when: not (valheim_outdated | bool)
+
+    - name: Extract labels from active alert
+      set_fact:
+        valheim_alert_labels: "{{ active_alert.json[0].labels }}"
+      when:
+        - not (valheim_outdated | bool)
+        - active_alert.json | length > 0
 
     - name: Resolve ValheimOutdated alert after update
       uri:
@@ -100,12 +143,12 @@
         method: POST
         body_format: json
         body:
-          - labels:
-              alertname: "ValheimOutdated"
-              instance: "{{ inventory_hostname }}"
+          - labels: "{{ valheim_alert_labels }}"
             annotations:
               summary: "Valheim server has been updated on {{ inventory_hostname }}"
             endsAt: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}"
         headers:
           Content-Type: "application/json"
-      when: valheim_needs_update
+      when:
+        - not (valheim_outdated | bool)
+        - valheim_alert_labels is defined
