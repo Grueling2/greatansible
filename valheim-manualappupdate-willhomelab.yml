@@ -17,11 +17,11 @@
 
     - name: Query SteamCMD for latest Valheim version
       command: >
+        sudo -u steam
         /home/steam/steamcmd/steamcmd.sh
         +login {{ valheim_steam_user }}
         +app_info_print {{ valheim_app_id }}
         +quit
-      become_user: steam
       register: steamcmd_info
       changed_when: false
 
@@ -67,12 +67,12 @@
 
     - name: Update Valheim Dedicated Server
       command: >
+        sudo -u steam
         /home/steam/steamcmd/steamcmd.sh
         +force_install_dir {{ valheim_install_dir }}
         +login {{ valheim_steam_user }}
         +app_update {{ valheim_app_id }} validate
         +quit
-      become_user: steam
       register: valheim_update
       when: valheim_needs_update | bool
 
