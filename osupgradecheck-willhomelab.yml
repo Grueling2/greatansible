@@ -1,0 +1,168 @@
+---
+- name: Homelab - Check Ubuntu Release Upgrades and Alert
+  hosts: "{{ target }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    alert_name: UbuntuReleaseUpgradeAvailable
+
+  pre_tasks:
+    - name: Verify Semaphore Variable Group inputs
+      ansible.builtin.assert:
+        that:
+          - target is defined
+          - target | length > 0
+          - alertmanager_url is defined
+          - alertmanager_url | length > 0
+        quiet: true
+
+    - name: Set Alertmanager API endpoint
+      ansible.builtin.set_fact:
+        alert_api: "{{ alertmanager_url | regex_replace('/+$', '') }}/api/v2/alerts"
+
+    - name: Verify Ubuntu operating system
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'Ubuntu'
+        fail_msg: This playbook only supports Ubuntu.
+
+  tasks:
+    - name: Read installed Ubuntu release
+      ansible.builtin.command:
+        argv: [lsb_release, -ds]
+      register: ubuntu_version
+      changed_when: false
+
+    - name: Read release-upgrade policy
+      ansible.builtin.command:
+        argv: [grep, -E, '^Prompt=', /etc/update-manager/release-upgrades]
+      register: upgrade_policy
+      changed_when: false
+
+    - name: Check for available Ubuntu release upgrade
+      ansible.builtin.command:
+        argv: [do-release-upgrade, -c]
+      register: release_check
+      changed_when: false
+      failed_when: false
+
+    - name: Combine release-check output
+      ansible.builtin.set_fact:
+        release_output: "{{ release_check.stdout | default('') }} {{ release_check.stderr | default('') }}"
+
+    - name: Detect available release
+      ansible.builtin.set_fact:
+        upgrade_available: "{{ release_output is search(\"New release '[^']+' available\") }}"
+        offered_version: "{{ (release_output | regex_findall(\"New release '([^']+)' available\") | first) | default('') }}"
+
+    - name: Validate release-check result
+      ansible.builtin.assert:
+        that:
+          - >-
+            (upgrade_available | bool and release_check.rc == 0)
+            or
+            (not (upgrade_available | bool)
+             and release_check.rc == 1
+             and
+             ('No new release found' in release_output
+              or 'There is no development version of an LTS available' in release_output))
+        fail_msg: >-
+          Unexpected Ubuntu release-check result on {{ inventory_hostname }}.
+          Exit code={{ release_check.rc }}; output={{ release_output }}
+
+    - name: Display release-check results
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }}"
+          - "Installed: {{ ubuntu_version.stdout }}"
+          - "Policy: {{ upgrade_policy.stdout }}"
+          - "Upgrade available: {{ upgrade_available }}"
+          - "Offered release: {{ offered_version | default('None', true) }}"
+
+    - name: Retrieve current Alertmanager alerts
+      ansible.builtin.uri:
+        url: "{{ alert_api }}"
+        method: GET
+        status_code: 200
+        return_content: true
+        timeout: 30
+      register: existing_alerts
+      delegate_to: localhost
+      become: false
+      changed_when: false
+
+    - name: Match this host's Ubuntu release alerts
+      ansible.builtin.set_fact:
+        matching_alerts: >-
+          {{ existing_alerts.json
+             | selectattr('labels.alertname', 'defined')
+             | selectattr('labels.alertname', 'equalto', alert_name)
+             | selectattr('labels.instance', 'defined')
+             | selectattr('labels.instance', 'equalto', inventory_hostname)
+             | list }}
+
+    - name: Set alert timestamp
+      ansible.builtin.set_fact:
+        alert_start: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
+
+    - name: Submit or refresh Ubuntu upgrade alert
+      ansible.builtin.uri:
+        url: "{{ alert_api }}"
+        method: POST
+        body_format: json
+        status_code: 200
+        timeout: 30
+        body:
+          - labels:
+              alertname: "{{ alert_name }}"
+              severity: warning
+              instance: "{{ inventory_hostname }}"
+            annotations:
+              summary: Ubuntu release upgrade available
+              description: >-
+                Host {{ inventory_hostname }} is running {{ ubuntu_version.stdout }}.
+                Ubuntu offers {{ offered_version }}. No automatic upgrade will be performed.
+            startsAt: >-
+              {{ (matching_alerts | first).startsAt
+                 if matching_alerts | length > 0 else alert_start }}
+      when: upgrade_available | bool
+      delegate_to: localhost
+      become: false
+      changed_when: false
+
+    - name: Resolve existing Ubuntu release alerts
+      ansible.builtin.uri:
+        url: "{{ alert_api }}"
+        method: POST
+        body_format: json
+        status_code: 200
+        timeout: 30
+        body:
+          - labels: "{{ item.labels }}"
+            annotations:
+              summary: Ubuntu release upgrade warning cleared
+              description: >-
+                {{ inventory_hostname }} was checked successfully.
+                No eligible Ubuntu release upgrade is currently offered.
+            startsAt: "{{ item.startsAt }}"
+            endsAt: "{{ alert_start }}"
+      loop: "{{ matching_alerts }}"
+      when:
+        - not (upgrade_available | bool)
+        - matching_alerts | length > 0
+      delegate_to: localhost
+      become: false
+      changed_when: false
+
+    - name: Final host summary
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }}"
+          - "Installed Ubuntu: {{ ubuntu_version.stdout }}"
+          - "Upgrade policy: {{ upgrade_policy.stdout }}"
+          - "Upgrade available: {{ upgrade_available }}"
+          - "Offered release: {{ offered_version | default('None', true) }}"
+          - "No OS upgrade performed."
+          - "No packages installed."
+          - "No reboot performed."

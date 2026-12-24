@@ -1,25 +1,62 @@
 ---
 - name: Check Node-RED installed and latest versions, store in DB, and alert if outdated
   hosts: "{{ target }}"
-  become: yes
+  become: true
+  gather_facts: false
 
   pre_tasks:
     - name: Load secrets
-      include_vars: /var/lib/semaphore/.secrets.yml
+      ansible.builtin.include_vars:
+        file: /var/lib/semaphore/.secrets.yml
+      no_log: true
+
+    - name: Validate required configuration
+      ansible.builtin.assert:
+        that:
+          - mariadb_host is defined
+          - mariadb_user is defined
+          - mariadb_password is defined
+          - mariadb_db is defined
+          - alertmanager_url is defined
+        quiet: true
 
   tasks:
     - name: Ensure PyMySQL is installed
-      apt:
+      ansible.builtin.apt:
         name: python3-pymysql
         state: present
 
     - name: Get Node-RED installed version
-      command: node-red --version
+      ansible.builtin.command:
+        argv: [node-red, --version]
       register: nodered_version_output
+      changed_when: false
 
     - name: Extract installed Node-RED version
-      set_fact:
-        nodered_installed_version: "{{ nodered_version_output.stdout_lines[0] | regex_replace('Node-RED v', '') | trim }}"
+      ansible.builtin.set_fact:
+        nodered_installed_version: >-
+          {{ (nodered_version_output.stdout | regex_findall('[0-9]+[.][0-9]+[.][0-9]+') | first) | default('') }}
+
+    - name: Fetch latest Node-RED version from npm registry
+      ansible.builtin.uri:
+        url: https://registry.npmjs.org/node-red/latest
+        method: GET
+        status_code: 200
+        return_content: true
+        timeout: 30
+      register: nodered_latest
+      changed_when: false
+
+    - name: Extract latest Node-RED version
+      ansible.builtin.set_fact:
+        nodered_latest_version: "{{ nodered_latest.json.version | default('') }}"
+
+    - name: Validate both version values
+      ansible.builtin.assert:
+        that:
+          - nodered_installed_version is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+          - nodered_latest_version is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+        fail_msg: Unable to parse Node-RED versions; no alert changes will be made.
 
     - name: Insert installed Node-RED version into MariaDB
       community.mysql.mysql_query:
@@ -27,19 +64,14 @@
         login_user: "{{ mariadb_user }}"
         login_password: "{{ mariadb_password }}"
         login_db: "{{ mariadb_db }}"
-        query: >
+        query: >-
           INSERT INTO app_versions (hostname, app_name, version, checked_at)
-          VALUES ('{{ inventory_hostname }}', 'node-red', '{{ nodered_installed_version }}', NOW());
-
-    - name: Fetch latest Node-RED version from npm registry
-      uri:
-        url: https://registry.npmjs.org/node-red/latest
-        return_content: yes
-      register: nodered_latest
-
-    - name: Extract latest version field
-      set_fact:
-        nodered_latest_version: "{{ nodered_latest.json.version }}"
+          VALUES (%s, %s, %s, NOW())
+        positional_args:
+          - "{{ inventory_hostname }}"
+          - node-red
+          - "{{ nodered_installed_version }}"
+      no_log: true
 
     - name: Insert latest Node-RED version into MariaDB
       community.mysql.mysql_query:
@@ -47,56 +79,89 @@
         login_user: "{{ mariadb_user }}"
         login_password: "{{ mariadb_password }}"
         login_db: "{{ mariadb_db }}"
-        query: >
+        query: >-
           INSERT INTO app_latest_versions (app_name, latest_version, checked_at)
-          VALUES ('node-red', '{{ nodered_latest_version }}', NOW());
+          VALUES (%s, %s, NOW())
+        positional_args:
+          - node-red
+          - "{{ nodered_latest_version }}"
+      no_log: true
 
     - name: Determine if Node-RED is outdated
-      set_fact:
-        nodered_outdated: "{{ (nodered_latest_version is version(nodered_installed_version, '>')) }}"
+      ansible.builtin.set_fact:
+        nodered_outdated: "{{ nodered_latest_version is version(nodered_installed_version, '>') }}"
+        alert_api: "{{ alertmanager_url | regex_replace('/+$', '') }}/api/v2/alerts"
 
-    - name: Send Alertmanager alert if Node-RED is outdated
-      uri:
-        url: "{{ alertmanager_url }}/api/v2/alerts"
+    - name: Retrieve existing Node-RED alerts
+      ansible.builtin.uri:
+        url: "{{ alert_api }}"
+        method: GET
+        status_code: 200
+        return_content: true
+        timeout: 30
+      register: existing_alerts
+      changed_when: false
+
+    - name: Match Node-RED alert using original labels
+      ansible.builtin.set_fact:
+        matching_alerts: >-
+          {{ existing_alerts.json
+             | selectattr('labels.alertname', 'defined')
+             | selectattr('labels.alertname', 'equalto', 'NodeRedOutdated')
+             | selectattr('labels.instance', 'defined')
+             | selectattr('labels.instance', 'equalto', inventory_hostname)
+             | list }}
+
+    - name: Set current UTC timestamp
+      ansible.builtin.set_fact:
+        alert_now: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
+
+    - name: Submit or refresh Node-RED outdated alert
+      ansible.builtin.uri:
+        url: "{{ alert_api }}"
         method: POST
         body_format: json
+        status_code: 200
+        timeout: 30
         body:
           - labels:
-              alertname: "NodeRedOutdated"
-              severity: "warning"
+              alertname: NodeRedOutdated
+              severity: warning
               instance: "{{ inventory_hostname }}"
             annotations:
               summary: "Node-RED is outdated on {{ inventory_hostname }}"
-              description: |
-                Installed version: {{ nodered_installed_version }}
-                Latest version: {{ nodered_latest_version }}
-
-                Node-RED is outdated and requires a manual update.
-
-                To update:
-                1. Log in to the Semaphore UI.
-                2. Go to Task Templates.
-                3. Run: "Node-RED Manual App Update and Resolve Alert".
-
-                This will update the app, write new version info to the database,
-                and automatically resolve this alert once the update is complete.
-            startsAt: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}"
-        headers:
-          Content-Type: "application/json"
+              description: >-
+                Installed version: {{ nodered_installed_version }}.
+                Latest version: {{ nodered_latest_version }}.
+                Run 'Node-RED Manual App Update and Resolve Alert' in Semaphore.
+            startsAt: >-
+              {{ (matching_alerts | first).startsAt
+                 if matching_alerts | length > 0 else alert_now }}
       when: nodered_outdated | bool
+      changed_when: false
 
-    - name: Resolve Node-RED outdated alert if up to date
-      uri:
-        url: "{{ alertmanager_url }}/api/v2/alerts"
+    - name: Resolve matching Node-RED outdated alerts when current
+      ansible.builtin.uri:
+        url: "{{ alert_api }}"
         method: POST
         body_format: json
+        status_code: 200
+        timeout: 30
         body:
-          - labels:
-              alertname: "NodeRedOutdated"
-              instance: "{{ inventory_hostname }}"
+          - labels: "{{ item.labels }}"
             annotations:
               summary: "Node-RED is now up to date on {{ inventory_hostname }}"
-            endsAt: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}"
-        headers:
-          Content-Type: "application/json"
-      when: not nodered_outdated | bool
+            startsAt: "{{ item.startsAt }}"
+            endsAt: "{{ alert_now }}"
+      loop: "{{ matching_alerts }}"
+      when: not (nodered_outdated | bool)
+      changed_when: false
+
+    - name: Show version-check summary
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }}"
+          - "Installed Node-RED: {{ nodered_installed_version }}"
+          - "Latest Node-RED: {{ nodered_latest_version }}"
+          - "Outdated: {{ nodered_outdated }}"
+          - "Existing matching alerts: {{ matching_alerts | length }}"
