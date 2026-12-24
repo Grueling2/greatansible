@@ -7,7 +7,6 @@
   vars:
     compose_directory: /opt/monitoring
     grafana_data: /opt/monitoring/grafana
-    backup_directory: /opt/monitoring/backups/grafana
     application_name: grafana
     alert_name: DockerApplicationOutdated
     health_url: http://127.0.0.1:3000/api/health
@@ -68,7 +67,7 @@
       delay: 5
       until: github_release is succeeded
 
-    - name: Parse latest release and update requirement
+    - name: Parse latest release
       ansible.builtin.set_fact:
         latest_version: "{{ github_release.json.tag_name | regex_replace('^v', '') }}"
 
@@ -87,47 +86,18 @@
       ansible.builtin.debug:
         msg: "Grafana installed={{ installed_before }}, latest={{ latest_version }}, update_required={{ update_required }}"
 
-    - name: Back up and update Grafana only if outdated
+    - name: Update Grafana only if outdated
       when: update_required | bool
       block:
-        - name: Record previous image ID
+        - name: Record previous Docker image ID
           ansible.builtin.command:
-            argv: [docker, inspect, "--format={{ '{{' }}.Image{{ '}}' }}", grafana]
+            argv:
+              - docker
+              - inspect
+              - "--format={{ '{{' }}.Image{{ '}}' }}"
+              - grafana
           register: previous_image
           changed_when: false
-
-        - name: Create backup directory
-          ansible.builtin.file:
-            path: "{{ backup_directory }}"
-            state: directory
-            mode: '0700'
-
-        - name: Set backup filename
-          ansible.builtin.set_fact:
-            backup_file: "{{ backup_directory }}/grafana-{{ now(utc=true).strftime('%Y%m%dT%H%M%SZ') }}.tar.gz"
-
-        - name: Stop Grafana for consistent SQLite backup
-          ansible.builtin.command:
-            argv: [docker, compose, stop, grafana]
-            chdir: "{{ compose_directory }}"
-          changed_when: true
-
-        - name: Archive Grafana persistent data
-          ansible.builtin.command:
-            argv: [tar, -C, /opt/monitoring, -czf, "{{ backup_file }}", grafana]
-          changed_when: true
-
-        - name: Test archive integrity
-          ansible.builtin.command:
-            argv: [tar, -tzf, "{{ backup_file }}"]
-          register: archive_check
-          changed_when: false
-
-        - name: Require database in backup
-          ansible.builtin.assert:
-            that:
-              - "'grafana/grafana.db' in archive_check.stdout_lines"
-            fail_msg: Grafana SQLite database missing from backup. Update aborted.
 
         - name: Pull latest Grafana image
           ansible.builtin.command:
@@ -142,23 +112,14 @@
           changed_when: true
 
       rescue:
-        - name: Attempt to restart Grafana after failed update
-          ansible.builtin.command:
-            argv: [docker, compose, up, -d, --no-deps, grafana]
-            chdir: "{{ compose_directory }}"
-          register: restart_attempt
-          failed_when: false
-          changed_when: true
-
-        - name: Stop on backup or update failure
+        - name: Stop on update failure
           ansible.builtin.fail:
             msg: >-
-              Grafana backup/update failed. No Alertmanager resolution was sent.
-              Previous image ID={{ previous_image.stdout | default('unknown') }};
-              backup={{ backup_file | default('not created') }}.
-              Grafana restart was attempted; inspect service and restore manually if needed.
+              Grafana update failed. Previous image ID:
+              {{ previous_image.stdout | default('unknown') }}.
+              No automatic rollback or Alertmanager resolution was performed.
 
-    - name: Wait for Grafana health endpoint
+    - name: Wait for Grafana health endpoint and database
       ansible.builtin.uri:
         url: "{{ health_url }}"
         status_code: 200
@@ -180,7 +141,7 @@
       ansible.builtin.set_fact:
         installed_version: "{{ (after_result.stdout | regex_findall('[0-9]+[.][0-9]+[.][0-9]+') | first) | default('') }}"
 
-    - name: Verify running Grafana is current
+    - name: Verify Grafana is current
       ansible.builtin.assert:
         that:
           - installed_version is match('^[0-9]+[.][0-9]+[.][0-9]+$')
@@ -265,7 +226,7 @@
           - "Verified Grafana version: {{ installed_version }}"
           - "Latest GitHub version: {{ latest_version }}"
           - "Update needed: {{ update_required }}"
-          - "Backup: {{ backup_file | default('not needed') }}"
+          - "No additional backup archive was created."
           - "MariaDB version records written."
           - "Matching Alertmanager alerts processed: {{ matching_alerts | length }}"
           - "Other Docker services were not targeted."
