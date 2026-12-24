@@ -1,0 +1,319 @@
+---
+- name: Docker Pi Host - Auto Update Blackbox Exporter and Resolve Alert
+  hosts: "{{ target }}"
+  become: true
+  gather_facts: false
+
+  vars:
+    compose_directory: /opt/monitoring
+    compose_service: blackbox_exporter
+    container_name: blackbox_exporter
+    application_name: blackbox-exporter
+    github_repo: prometheus/blackbox_exporter
+    alert_name: DockerApplicationOutdated
+
+  pre_tasks:
+
+    - name: Load MariaDB and Alertmanager secrets
+      ansible.builtin.include_vars:
+        file: /var/lib/semaphore/.secrets.yml
+      no_log: true
+
+    - name: Verify required configuration
+      ansible.builtin.assert:
+        that:
+          - mariadb_host is defined
+          - mariadb_user is defined
+          - mariadb_password is defined
+          - mariadb_db is defined
+          - alertmanager_url is defined
+        fail_msg: "Required MariaDB or Alertmanager configuration is missing."
+        quiet: true
+
+    - name: Verify Docker Compose project exists
+      ansible.builtin.stat:
+        path: "{{ compose_directory }}/docker-compose.yml"
+      register: compose_file
+
+    - name: Assert Docker Compose file exists
+      ansible.builtin.assert:
+        that:
+          - compose_file.stat.exists
+        fail_msg: "Docker Compose file not found."
+
+    - name: Verify Blackbox Exporter configuration exists
+      ansible.builtin.stat:
+        path: /opt/monitoring/blackbox/blackbox.yml
+      register: blackbox_config
+
+    - name: Assert Blackbox configuration exists
+      ansible.builtin.assert:
+        that:
+          - blackbox_config.stat.exists
+        fail_msg: "Blackbox Exporter configuration file not found."
+
+  tasks:
+
+    - name: Get installed Blackbox Exporter version
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - "{{ container_name }}"
+          - /bin/blackbox_exporter
+          - --version
+      register: version_before
+      changed_when: false
+
+    - name: Extract installed version
+      ansible.builtin.set_fact:
+        installed_before: >-
+          {{
+            version_before.stdout
+            | regex_findall('[0-9]+[.][0-9]+[.][0-9]+')
+            | first
+          }}
+
+    - name: Verify installed version
+      ansible.builtin.assert:
+        that:
+          - installed_before is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+        fail_msg: "Unable to determine installed Blackbox Exporter version."
+
+    - name: Get latest GitHub release
+      ansible.builtin.uri:
+        url: "https://api.github.com/repos/{{ github_repo }}/releases/latest"
+        method: GET
+        return_content: true
+        status_code: 200
+        timeout: 30
+      register: github_release
+      changed_when: false
+      retries: 3
+      delay: 5
+      until: github_release is succeeded
+
+    - name: Extract latest GitHub version
+      ansible.builtin.set_fact:
+        latest_version: >-
+          {{
+            github_release.json.tag_name
+            | regex_replace('^v', '')
+          }}
+
+    - name: Verify latest version
+      ansible.builtin.assert:
+        that:
+          - latest_version is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+        fail_msg: "Unable to determine latest GitHub release."
+
+    - name: Determine if update is required
+      ansible.builtin.set_fact:
+        update_required: >-
+          {{
+            latest_version is version(installed_before, '>')
+          }}
+
+    - name: Display version comparison
+      ansible.builtin.debug:
+        msg:
+          application: "{{ application_name }}"
+          installed: "{{ installed_before }}"
+          latest: "{{ latest_version }}"
+          update_required: "{{ update_required }}"
+
+    - name: Update Blackbox Exporter when outdated
+      when: update_required | bool
+      block:
+
+        - name: Record previous Docker image ID
+          ansible.builtin.command:
+            argv:
+              - docker
+              - inspect
+              - "--format={{ '{{' }}.Image{{ '}}' }}"
+              - "{{ container_name }}"
+          register: previous_image
+          changed_when: false
+
+        - name: Display previous image ID
+          ansible.builtin.debug:
+            msg: "Previous Docker image: {{ previous_image.stdout }}"
+
+        - name: Pull latest Blackbox Exporter image
+          ansible.builtin.command:
+            argv:
+              - docker
+              - compose
+              - pull
+              - blackbox_exporter
+            chdir: "{{ compose_directory }}"
+          register: pull_result
+          changed_when: true
+
+        - name: Recreate Blackbox Exporter container
+          ansible.builtin.command:
+            argv:
+              - docker
+              - compose
+              - up
+              - -d
+              - --no-deps
+              - blackbox_exporter
+            chdir: "{{ compose_directory }}"
+          register: update_result
+          changed_when: true
+
+      rescue:
+
+        - name: Report update failure
+          ansible.builtin.fail:
+            msg: >-
+              Blackbox Exporter Docker update failed.
+              Previous image ID:
+              {{ previous_image.stdout | default('unavailable') }}.
+              Alertmanager resolution was not submitted.
+
+    - name: Wait for Blackbox Exporter metrics endpoint
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9115/metrics
+        method: GET
+        status_code: 200
+        timeout: 10
+      register: metrics_check
+      retries: 12
+      delay: 5
+      until: metrics_check is succeeded
+      changed_when: false
+
+    - name: Get running Blackbox Exporter version
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - "{{ container_name }}"
+          - /bin/blackbox_exporter
+          - --version
+      register: version_after
+      changed_when: false
+
+    - name: Extract verified installed version
+      ansible.builtin.set_fact:
+        installed_version: >-
+          {{
+            version_after.stdout
+            | regex_findall('[0-9]+[.][0-9]+[.][0-9]+')
+            | first
+          }}
+
+    - name: Verify Blackbox Exporter is current
+      ansible.builtin.assert:
+        that:
+          - installed_version is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+          - installed_version is version(latest_version, '>=')
+        fail_msg: >-
+          Blackbox Exporter verification failed.
+          Installed: {{ installed_version }}.
+          Latest: {{ latest_version }}.
+          Alertmanager resolution will not be submitted.
+        success_msg: >-
+          Blackbox Exporter verified successfully.
+          Installed version: {{ installed_version }}.
+
+    - name: Store installed Blackbox Exporter version
+      community.mysql.mysql_query:
+        login_host: "{{ mariadb_host }}"
+        login_user: "{{ mariadb_user }}"
+        login_password: "{{ mariadb_password }}"
+        login_db: "{{ mariadb_db }}"
+        query: >-
+          INSERT INTO app_versions
+          (hostname, app_name, version, checked_at)
+          VALUES (%s, %s, %s, NOW())
+        positional_args:
+          - "{{ inventory_hostname }}"
+          - "{{ application_name }}"
+          - "{{ installed_version }}"
+      no_log: true
+
+    - name: Store latest Blackbox Exporter version
+      community.mysql.mysql_query:
+        login_host: "{{ mariadb_host }}"
+        login_user: "{{ mariadb_user }}"
+        login_password: "{{ mariadb_password }}"
+        login_db: "{{ mariadb_db }}"
+        query: >-
+          INSERT INTO app_latest_versions
+          (app_name, latest_version, checked_at)
+          VALUES (%s, %s, NOW())
+        positional_args:
+          - "{{ application_name }}"
+          - "{{ latest_version }}"
+      no_log: true
+
+    - name: Retrieve Alertmanager alerts
+      ansible.builtin.uri:
+        url: "{{ alertmanager_url | regex_replace('/+$', '') }}/api/v2/alerts"
+        method: GET
+        return_content: true
+        status_code: 200
+        timeout: 30
+      register: alertmanager_alerts
+      changed_when: false
+
+    - name: Find matching Blackbox Exporter alerts
+      ansible.builtin.set_fact:
+        matching_alerts: >-
+          {{
+            alertmanager_alerts.json
+            | selectattr('labels.alertname', 'defined')
+            | selectattr('labels.alertname', 'equalto', alert_name)
+            | selectattr('labels.application', 'defined')
+            | selectattr('labels.application', 'equalto', application_name)
+            | selectattr('labels.instance', 'defined')
+            | selectattr('labels.instance', 'equalto', inventory_hostname)
+            | list
+          }}
+
+    - name: Display matching alert count
+      ansible.builtin.debug:
+        msg: "Matching Blackbox Exporter alerts: {{ matching_alerts | length }}"
+
+    - name: Resolve verified Blackbox Exporter alerts
+      ansible.builtin.uri:
+        url: "{{ alertmanager_url | regex_replace('/+$', '') }}/api/v2/alerts"
+        method: POST
+        body_format: json
+        headers:
+          Content-Type: application/json
+        body:
+          - labels: "{{ item.labels }}"
+            annotations:
+              summary: "Blackbox Exporter successfully updated"
+              description: >-
+                Blackbox Exporter on {{ inventory_hostname }}
+                has been verified as current.
+                Installed version: {{ installed_version }}.
+                Latest GitHub release: {{ latest_version }}.
+            startsAt: "{{ item.startsAt }}"
+            endsAt: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
+        status_code: 200
+        timeout: 30
+      loop: "{{ matching_alerts }}"
+      loop_control:
+        label: "{{ application_name }}"
+      changed_when: false
+
+    - name: Display final update summary
+      ansible.builtin.debug:
+        msg:
+          - "Blackbox Exporter monitoring and update completed."
+          - "Docker Host: {{ inventory_hostname }}"
+          - "Previous version: {{ installed_before }}"
+          - "Verified installed version: {{ installed_version }}"
+          - "Latest GitHub release: {{ latest_version }}"
+          - "Update required: {{ update_required }}"
+          - "Blackbox Exporter metrics endpoint responding."
+          - "MariaDB records written."
+          - "Matching alerts resolved: {{ matching_alerts | length }}"
+          - "No other Docker applications were updated."
