@@ -1,8 +1,8 @@
 ---
 - name: Homelab - Check Ubuntu Release Upgrades and Alert
   hosts: "{{ target }}"
-  become: true
-  gather_facts: true
+  become: false
+  gather_facts: false
 
   vars:
     alert_name: UbuntuReleaseUpgradeAvailable
@@ -21,10 +21,17 @@
       ansible.builtin.set_fact:
         alert_api: "{{ alertmanager_url | regex_replace('/+$', '') }}/api/v2/alerts"
 
+    - name: Read operating system identity
+      ansible.builtin.command:
+        argv: [grep, -x, ID=ubuntu, /etc/os-release]
+      register: ubuntu_identity
+      changed_when: false
+      failed_when: false
+
     - name: Verify Ubuntu operating system
       ansible.builtin.assert:
         that:
-          - ansible_facts['distribution'] == 'Ubuntu'
+          - ubuntu_identity.rc == 0
         fail_msg: This playbook only supports Ubuntu.
 
   tasks:
