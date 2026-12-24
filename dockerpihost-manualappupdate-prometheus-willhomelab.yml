@@ -7,7 +7,6 @@
   vars:
     compose_directory: /opt/monitoring
     prometheus_data: /opt/monitoring/prometheus/data
-    backup_directory: /opt/monitoring/backups/prometheus
     application_name: prometheus
     alert_name: DockerApplicationOutdated
     readiness_url: http://127.0.0.1:9090/-/ready
@@ -91,48 +90,18 @@
       ansible.builtin.debug:
         msg: "Prometheus installed={{ installed_before }}, latest={{ latest_version }}, update_required={{ update_required }}"
 
-    - name: Back up and update Prometheus when outdated
+    - name: Update Prometheus only when outdated
       when: update_required | bool
       block:
         - name: Record previous Docker image ID
           ansible.builtin.command:
-            argv: [docker, inspect, "--format={{ '{{' }}.Image{{ '}}' }}", prometheus]
+            argv:
+              - docker
+              - inspect
+              - "--format={{ '{{' }}.Image{{ '}}' }}"
+              - prometheus
           register: previous_image
           changed_when: false
-
-        - name: Create backup directory
-          ansible.builtin.file:
-            path: "{{ backup_directory }}"
-            state: directory
-            mode: '0700'
-
-        - name: Set backup filename
-          ansible.builtin.set_fact:
-            backup_file: "{{ backup_directory }}/prometheus-{{ now(utc=true).strftime('%Y%m%dT%H%M%SZ') }}.tar.gz"
-
-        - name: Stop Prometheus for consistent TSDB backup
-          ansible.builtin.command:
-            argv: [docker, compose, stop, prometheus]
-            chdir: "{{ compose_directory }}"
-          changed_when: true
-
-        - name: Archive Prometheus data, rules and configuration
-          ansible.builtin.command:
-            argv: [tar, -C, "{{ compose_directory }}", -czf, "{{ backup_file }}", prometheus]
-          changed_when: true
-
-        - name: Verify archive integrity
-          ansible.builtin.command:
-            argv: [tar, -tzf, "{{ backup_file }}"]
-          register: archive_check
-          changed_when: false
-
-        - name: Require configuration and data directory in archive
-          ansible.builtin.assert:
-            that:
-              - "'prometheus/prometheus.yml' in archive_check.stdout_lines"
-              - "'prometheus/data/' in archive_check.stdout_lines"
-            fail_msg: Backup verification failed. Update aborted.
 
         - name: Pull latest Prometheus image
           ansible.builtin.command:
@@ -147,21 +116,12 @@
           changed_when: true
 
       rescue:
-        - name: Attempt to restart Prometheus after failure
-          ansible.builtin.command:
-            argv: [docker, compose, up, -d, --no-deps, prometheus]
-            chdir: "{{ compose_directory }}"
-          register: restart_attempt
-          failed_when: false
-          changed_when: true
-
-        - name: Stop after failed backup or upgrade
+        - name: Stop after update failure
           ansible.builtin.fail:
             msg: >-
-              Prometheus backup/update failed. No Alertmanager resolution sent.
-              Previous image ID={{ previous_image.stdout | default('unknown') }};
-              backup={{ backup_file | default('not created') }}.
-              Restart attempted, but no automatic rollback performed.
+              Prometheus update failed. Previous image ID:
+              {{ previous_image.stdout | default('unknown') }}.
+              No automatic rollback or Alertmanager resolution was performed.
 
     - name: Wait until Prometheus is ready
       ansible.builtin.uri:
@@ -274,7 +234,7 @@
           - "Verified running version: {{ installed_version }}"
           - "Latest GitHub version: {{ latest_version }}"
           - "Update needed: {{ update_required }}"
-          - "Backup: {{ backup_file | default('not required') }}"
+          - "No additional backup archive was created."
           - "MariaDB version records written."
           - "Matching Alertmanager alerts processed: {{ matching_alerts | length }}"
           - "Other Docker services were not targeted."
