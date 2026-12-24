@@ -138,6 +138,7 @@
         body:
           - labels:
               alertname: "PiHoleOutdated"
+              severity: "warning"
               instance: "{{ inventory_hostname }}"
             annotations:
               summary: "Pi-hole is now up to date on {{ inventory_hostname }}"

@@ -104,6 +104,7 @@
         body:
           - labels:
               alertname: "NPMOutdated"
+              severity: "warning"
               instance: "{{ inventory_hostname }}"
             annotations:
               summary: "Nginx Proxy Manager is now up to date on {{ inventory_hostname }}"
