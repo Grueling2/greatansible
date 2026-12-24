@@ -263,7 +263,7 @@
 
                 No automatic upgrade has been performed.
             startsAt: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
-            endsAt: "{{ (now(utc=true) + timedelta(days=2)).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
+            endsAt: "{{ '%Y-%m-%dT%H:%M:%SZ' | strftime((now(utc=true).timestamp() | int) + 172800, utc=true) }}"
         status_code: 200
         timeout: 30
       loop: "{{ app_results }}"
