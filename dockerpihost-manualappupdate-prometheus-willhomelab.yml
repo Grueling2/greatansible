@@ -1,0 +1,280 @@
+---
+- name: Docker Pi Host - Auto Update Prometheus and Resolve Alert
+  hosts: "{{ target }}"
+  become: true
+  gather_facts: false
+
+  vars:
+    compose_directory: /opt/monitoring
+    prometheus_data: /opt/monitoring/prometheus/data
+    backup_directory: /opt/monitoring/backups/prometheus
+    application_name: prometheus
+    alert_name: DockerApplicationOutdated
+    readiness_url: http://127.0.0.1:9090/-/ready
+    buildinfo_url: http://127.0.0.1:9090/api/v1/status/buildinfo
+    alert_api: "{{ alertmanager_url | regex_replace('/+$', '') }}/api/v2/alerts"
+
+  pre_tasks:
+    - name: Load MariaDB and Alertmanager secrets
+      ansible.builtin.include_vars:
+        file: /var/lib/semaphore/.secrets.yml
+      no_log: true
+
+    - name: Verify required configuration
+      ansible.builtin.assert:
+        that:
+          - mariadb_host is defined
+          - mariadb_user is defined
+          - mariadb_password is defined
+          - mariadb_db is defined
+          - alertmanager_url is defined
+        fail_msg: Required MariaDB or Alertmanager configuration is missing.
+        quiet: true
+
+    - name: Check Compose and Prometheus paths
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ compose_directory }}/docker-compose.yml"
+        - "{{ compose_directory }}/prometheus/prometheus.yml"
+        - "{{ prometheus_data }}"
+      register: path_checks
+
+    - name: Require Compose file, Prometheus config, and data directory
+      ansible.builtin.assert:
+        that:
+          - path_checks.results[0].stat.isreg | default(false)
+          - path_checks.results[1].stat.isreg | default(false)
+          - path_checks.results[2].stat.isdir | default(false)
+        fail_msg: Required Prometheus configuration or data directory is missing.
+
+  tasks:
+    - name: Read installed Prometheus version
+      ansible.builtin.command:
+        argv: [docker, exec, prometheus, prometheus, --version]
+      register: version_before
+      changed_when: false
+
+    - name: Parse installed version
+      ansible.builtin.set_fact:
+        installed_before: "{{ (version_before.stdout | regex_findall('[0-9]+[.][0-9]+[.][0-9]+') | first) | default('') }}"
+
+    - name: Fetch latest GitHub release
+      ansible.builtin.uri:
+        url: https://api.github.com/repos/prometheus/prometheus/releases/latest
+        method: GET
+        status_code: 200
+        return_content: true
+        timeout: 30
+      register: github_release
+      changed_when: false
+      retries: 3
+      delay: 5
+      until: github_release is succeeded
+
+    - name: Parse latest release
+      ansible.builtin.set_fact:
+        latest_version: "{{ github_release.json.tag_name | regex_replace('^v', '') }}"
+
+    - name: Validate versions
+      ansible.builtin.assert:
+        that:
+          - installed_before is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+          - latest_version is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+        fail_msg: Unable to parse installed or latest Prometheus version.
+
+    - name: Decide whether update is required
+      ansible.builtin.set_fact:
+        update_required: "{{ latest_version is version(installed_before, '>') }}"
+
+    - name: Display comparison
+      ansible.builtin.debug:
+        msg: "Prometheus installed={{ installed_before }}, latest={{ latest_version }}, update_required={{ update_required }}"
+
+    - name: Back up and update Prometheus when outdated
+      when: update_required | bool
+      block:
+        - name: Record previous Docker image ID
+          ansible.builtin.command:
+            argv: [docker, inspect, "--format={{ '{{' }}.Image{{ '}}' }}", prometheus]
+          register: previous_image
+          changed_when: false
+
+        - name: Create backup directory
+          ansible.builtin.file:
+            path: "{{ backup_directory }}"
+            state: directory
+            mode: '0700'
+
+        - name: Set backup filename
+          ansible.builtin.set_fact:
+            backup_file: "{{ backup_directory }}/prometheus-{{ now(utc=true).strftime('%Y%m%dT%H%M%SZ') }}.tar.gz"
+
+        - name: Stop Prometheus for consistent TSDB backup
+          ansible.builtin.command:
+            argv: [docker, compose, stop, prometheus]
+            chdir: "{{ compose_directory }}"
+          changed_when: true
+
+        - name: Archive Prometheus data, rules and configuration
+          ansible.builtin.command:
+            argv: [tar, -C, "{{ compose_directory }}", -czf, "{{ backup_file }}", prometheus]
+          changed_when: true
+
+        - name: Verify archive integrity
+          ansible.builtin.command:
+            argv: [tar, -tzf, "{{ backup_file }}"]
+          register: archive_check
+          changed_when: false
+
+        - name: Require configuration and data directory in archive
+          ansible.builtin.assert:
+            that:
+              - "'prometheus/prometheus.yml' in archive_check.stdout_lines"
+              - "'prometheus/data/' in archive_check.stdout_lines"
+            fail_msg: Backup verification failed. Update aborted.
+
+        - name: Pull latest Prometheus image
+          ansible.builtin.command:
+            argv: [docker, compose, pull, prometheus]
+            chdir: "{{ compose_directory }}"
+          changed_when: true
+
+        - name: Recreate only Prometheus
+          ansible.builtin.command:
+            argv: [docker, compose, up, -d, --no-deps, prometheus]
+            chdir: "{{ compose_directory }}"
+          changed_when: true
+
+      rescue:
+        - name: Attempt to restart Prometheus after failure
+          ansible.builtin.command:
+            argv: [docker, compose, up, -d, --no-deps, prometheus]
+            chdir: "{{ compose_directory }}"
+          register: restart_attempt
+          failed_when: false
+          changed_when: true
+
+        - name: Stop after failed backup or upgrade
+          ansible.builtin.fail:
+            msg: >-
+              Prometheus backup/update failed. No Alertmanager resolution sent.
+              Previous image ID={{ previous_image.stdout | default('unknown') }};
+              backup={{ backup_file | default('not created') }}.
+              Restart attempted, but no automatic rollback performed.
+
+    - name: Wait until Prometheus is ready
+      ansible.builtin.uri:
+        url: "{{ readiness_url }}"
+        method: GET
+        status_code: 200
+        timeout: 10
+      register: readiness
+      retries: 18
+      delay: 10
+      until: readiness is succeeded
+      changed_when: false
+
+    - name: Get running Prometheus build information
+      ansible.builtin.uri:
+        url: "{{ buildinfo_url }}"
+        method: GET
+        status_code: 200
+        return_content: true
+        timeout: 30
+      register: buildinfo
+      changed_when: false
+
+    - name: Extract running version
+      ansible.builtin.set_fact:
+        installed_version: "{{ buildinfo.json.data.version | default('') }}"
+
+    - name: Verify running Prometheus is current
+      ansible.builtin.assert:
+        that:
+          - buildinfo.json.status == 'success'
+          - installed_version is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+          - installed_version is version(latest_version, '>=')
+        fail_msg: Prometheus is not verified current. No resolution will be sent.
+
+    - name: Record installed Prometheus version in MariaDB
+      community.mysql.mysql_query:
+        login_host: "{{ mariadb_host }}"
+        login_user: "{{ mariadb_user }}"
+        login_password: "{{ mariadb_password }}"
+        login_db: "{{ mariadb_db }}"
+        query: >-
+          INSERT INTO app_versions (hostname, app_name, version, checked_at)
+          VALUES (%s, %s, %s, NOW())
+        positional_args:
+          - "{{ inventory_hostname }}"
+          - "{{ application_name }}"
+          - "{{ installed_version }}"
+      no_log: true
+
+    - name: Record latest Prometheus version in MariaDB
+      community.mysql.mysql_query:
+        login_host: "{{ mariadb_host }}"
+        login_user: "{{ mariadb_user }}"
+        login_password: "{{ mariadb_password }}"
+        login_db: "{{ mariadb_db }}"
+        query: >-
+          INSERT INTO app_latest_versions (app_name, latest_version, checked_at)
+          VALUES (%s, %s, NOW())
+        positional_args:
+          - "{{ application_name }}"
+          - "{{ latest_version }}"
+      no_log: true
+
+    - name: Retrieve Alertmanager alerts
+      ansible.builtin.uri:
+        url: "{{ alert_api }}"
+        method: GET
+        status_code: 200
+        return_content: true
+        timeout: 30
+      register: alert_response
+      changed_when: false
+
+    - name: Match Prometheus alerts using original labels
+      ansible.builtin.set_fact:
+        matching_alerts: >-
+          {{ alert_response.json
+             | selectattr('labels.alertname', 'defined')
+             | selectattr('labels.alertname', 'equalto', alert_name)
+             | selectattr('labels.application', 'defined')
+             | selectattr('labels.application', 'equalto', application_name)
+             | selectattr('labels.instance', 'defined')
+             | selectattr('labels.instance', 'equalto', inventory_hostname)
+             | list }}
+
+    - name: Submit verified Prometheus alert resolution
+      ansible.builtin.uri:
+        url: "{{ alert_api }}"
+        method: POST
+        body_format: json
+        status_code: 200
+        timeout: 30
+        body:
+          - labels: "{{ item.labels }}"
+            annotations:
+              summary: Prometheus verified current
+              description: "Prometheus {{ installed_version }} verified ready; latest GitHub release {{ latest_version }}."
+            startsAt: "{{ item.startsAt }}"
+            endsAt: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
+      loop: "{{ matching_alerts }}"
+      loop_control:
+        label: prometheus
+      changed_when: false
+
+    - name: Final update summary
+      ansible.builtin.debug:
+        msg:
+          - "Previous Prometheus version: {{ installed_before }}"
+          - "Verified running version: {{ installed_version }}"
+          - "Latest GitHub version: {{ latest_version }}"
+          - "Update needed: {{ update_required }}"
+          - "Backup: {{ backup_file | default('not required') }}"
+          - "MariaDB version records written."
+          - "Matching Alertmanager alerts processed: {{ matching_alerts | length }}"
+          - "Other Docker services were not targeted."
