@@ -1,0 +1,206 @@
+---
+- name: Check Docker Pi Host application versions, store in MariaDB, and alert
+  hosts: "{{ target }}"
+  become: true
+  gather_facts: false
+
+  pre_tasks:
+    - name: Load secrets
+      ansible.builtin.include_vars:
+        file: /var/lib/semaphore/.secrets.yml
+      no_log: true
+
+  vars:
+    docker_apps:
+      - name: semaphore
+        container: semaphore
+        executable: semaphore
+        github_repo: semaphoreui/semaphore
+
+      - name: grafana
+        container: grafana
+        executable: grafana
+        github_repo: grafana/grafana
+
+      - name: prometheus
+        container: prometheus
+        executable: prometheus
+        github_repo: prometheus/prometheus
+
+      - name: alertmanager
+        container: alertmanager
+        executable: alertmanager
+        github_repo: prometheus/alertmanager
+
+      - name: node-exporter
+        container: node_exporter
+        executable: /bin/node_exporter
+        github_repo: prometheus/node_exporter
+
+      - name: blackbox-exporter
+        container: blackbox_exporter
+        executable: /bin/blackbox_exporter
+        github_repo: prometheus/blackbox_exporter
+
+  tasks:
+
+    - name: Get installed application versions
+      ansible.builtin.command:
+        argv: >-
+          {{
+            ['docker', 'exec', item.container, item.executable]
+            + (['-v'] if item.name == 'grafana'
+               else ['version'] if item.name == 'semaphore'
+               else ['--version'])
+          }}
+      loop: "{{ docker_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: installed_results
+      changed_when: false
+
+    - name: Get latest GitHub releases
+      ansible.builtin.uri:
+        url: "https://api.github.com/repos/{{ item.github_repo }}/releases/latest"
+        method: GET
+        headers:
+          Accept: application/vnd.github+json
+        return_content: true
+        timeout: 30
+      loop: "{{ docker_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: latest_results
+      changed_when: false
+      retries: 3
+      delay: 5
+      until: latest_results is succeeded
+
+    - name: Build application version results
+      ansible.builtin.set_fact:
+        app_results: >-
+          {{
+            (app_results | default([]))
+            + [{
+                'name': item.name,
+                'installed': installed_version,
+                'latest': latest_version,
+                'outdated': latest_version is version(installed_version, '>')
+              }]
+          }}
+      vars:
+        installed_output: >-
+          {{
+            installed_results.results[app_index].stdout
+            ~ ' '
+            ~ installed_results.results[app_index].stderr
+          }}
+        installed_version: >-
+          {{
+            (
+              installed_output
+              | regex_findall('(?:^v|version\s+)([0-9]+\.[0-9]+\.[0-9]+)', multiline=True)
+            ) | first
+          }}
+        latest_version: >-
+          {{
+            latest_results.results[app_index].json.tag_name
+            | regex_replace('^v', '')
+          }}
+      loop: "{{ docker_apps }}"
+      loop_control:
+        index_var: app_index
+        label: "{{ item.name }}"
+
+    - name: Display version comparison
+      ansible.builtin.debug:
+        msg: >-
+          {{ item.name }}:
+          Installed={{ item.installed }},
+          Latest={{ item.latest }},
+          Outdated={{ item.outdated }}
+      loop: "{{ app_results }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Store installed versions in MariaDB
+      community.mysql.mysql_query:
+        login_host: "{{ mariadb_host }}"
+        login_user: "{{ mariadb_user }}"
+        login_password: "{{ mariadb_password }}"
+        login_db: "{{ mariadb_db }}"
+        query: >-
+          INSERT INTO app_versions
+          (hostname, app_name, version, checked_at)
+          VALUES (%s, %s, %s, NOW())
+        positional_args:
+          - "{{ inventory_hostname }}"
+          - "{{ item.name }}"
+          - "{{ item.installed }}"
+      loop: "{{ app_results }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+
+    - name: Store latest versions in MariaDB
+      community.mysql.mysql_query:
+        login_host: "{{ mariadb_host }}"
+        login_user: "{{ mariadb_user }}"
+        login_password: "{{ mariadb_password }}"
+        login_db: "{{ mariadb_db }}"
+        query: >-
+          INSERT INTO app_latest_versions
+          (app_name, latest_version, checked_at)
+          VALUES (%s, %s, NOW())
+        positional_args:
+          - "{{ item.name }}"
+          - "{{ item.latest }}"
+      loop: "{{ app_results }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+
+    - name: Send outdated application alerts
+      ansible.builtin.uri:
+        url: "{{ alertmanager_url }}/api/v2/alerts"
+        method: POST
+        body_format: json
+        body:
+          - labels:
+              alertname: DockerApplicationOutdated
+              severity: warning
+              instance: "{{ inventory_hostname }}"
+              application: "{{ item.name }}"
+            annotations:
+              summary: "{{ item.name }} update available"
+              description: >-
+                Installed version: {{ item.installed }}.
+                Latest release: {{ item.latest }}.
+                Review release notes and update manually.
+            startsAt: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
+            endsAt: "{{ (now(utc=true) + timedelta(days=2)).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
+        status_code: 200
+      loop: "{{ app_results }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: item.outdated | bool
+
+    - name: Resolve alerts for up-to-date applications
+      ansible.builtin.uri:
+        url: "{{ alertmanager_url }}/api/v2/alerts"
+        method: POST
+        body_format: json
+        body:
+          - labels:
+              alertname: DockerApplicationOutdated
+              severity: warning
+              instance: "{{ inventory_hostname }}"
+              application: "{{ item.name }}"
+            annotations:
+              summary: "{{ item.name }} is up to date"
+            endsAt: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
+        status_code: 200
+      loop: "{{ app_results }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: not item.outdated | bool
