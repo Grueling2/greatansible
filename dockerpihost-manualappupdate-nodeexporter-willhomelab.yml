@@ -1,0 +1,127 @@
+---
+- name: Docker Pi Host - Automatically Update Node Exporter
+  hosts: "{{ target }}"
+  become: true
+  gather_facts: false
+
+  vars:
+    compose_directory: /opt/monitoring
+    compose_service: node_exporter
+    container_name: node_exporter
+    github_repo: prometheus/node_exporter
+
+  tasks:
+
+    - name: Get currently installed Node Exporter version
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - "{{ container_name }}"
+          - /bin/node_exporter
+          - --version
+      register: version_before
+      changed_when: false
+
+    - name: Display currently installed version
+      ansible.builtin.debug:
+        msg: "{{ version_before.stdout_lines[0] }}"
+
+    - name: Record current Docker image ID
+      ansible.builtin.command:
+        argv:
+          - docker
+          - inspect
+          - --format={{ '{{' }}.Image{{ '}}' }}
+          - "{{ container_name }}"
+      register: image_before
+      changed_when: false
+
+    - name: Pull latest Node Exporter image
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - pull
+          - node_exporter
+        chdir: "{{ compose_directory }}"
+      register: pull_result
+      changed_when: "'Downloaded newer image' in pull_result.stdout"
+
+    - name: Recreate Node Exporter using latest image
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - up
+          - -d
+          - --no-deps
+          - node_exporter
+        chdir: "{{ compose_directory }}"
+      register: update_result
+      changed_when: true
+
+    - name: Wait for Node Exporter HTTP endpoint
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9100/metrics
+        method: GET
+        status_code: 200
+        timeout: 10
+      register: endpoint_check
+      retries: 12
+      delay: 5
+      until: endpoint_check is succeeded
+
+    - name: Get updated Node Exporter version
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - "{{ container_name }}"
+          - /bin/node_exporter
+          - --version
+      register: version_after
+      changed_when: false
+
+    - name: Extract installed version
+      ansible.builtin.set_fact:
+        installed_version: >-
+          {{
+            version_after.stdout
+            | regex_findall('[0-9]+[.][0-9]+[.][0-9]+')
+            | first
+          }}
+
+    - name: Fetch latest GitHub release
+      ansible.builtin.uri:
+        url: "https://api.github.com/repos/{{ github_repo }}/releases/latest"
+        method: GET
+        return_content: true
+        status_code: 200
+      register: github_release
+
+    - name: Extract latest release version
+      ansible.builtin.set_fact:
+        latest_version: "{{ github_release.json.tag_name | regex_replace('^v', '') }}"
+
+    - name: Verify Node Exporter is current
+      ansible.builtin.assert:
+        that:
+          - installed_version is version(latest_version, '>=')
+        fail_msg: >-
+          Node Exporter is running, but its installed version
+          {{ installed_version }} is older than the latest
+          GitHub release {{ latest_version }}.
+        success_msg: >-
+          Node Exporter successfully updated to {{ installed_version }}.
+
+    - name: Display final update summary
+      ansible.builtin.debug:
+        msg:
+          - "Node Exporter update completed."
+          - "Host: {{ inventory_hostname }}"
+          - "Previous version: {{ version_before.stdout_lines[0] }}"
+          - "Installed version: {{ installed_version }}"
+          - "Latest GitHub release: {{ latest_version }}"
+          - "HTTP endpoint: responding"
+          - "Other Docker services were not targeted."
