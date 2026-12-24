@@ -1,63 +1,114 @@
 ---
-- name: Check Docker Pi Host application versions, store in MariaDB, and alert
+- name: Docker Pi Host - Check Application Versions, Store in MariaDB, and Alert
   hosts: "{{ target }}"
   become: true
   gather_facts: false
 
-  pre_tasks:
-    - name: Load secrets
-      ansible.builtin.include_vars:
-        file: /var/lib/semaphore/.secrets.yml
-      no_log: true
-
   vars:
+
     docker_apps:
+
       - name: semaphore
         container: semaphore
         executable: semaphore
+        args: ["version"]
         github_repo: semaphoreui/semaphore
 
       - name: grafana
         container: grafana
         executable: grafana
+        args: ["-v"]
         github_repo: grafana/grafana
 
       - name: prometheus
         container: prometheus
         executable: prometheus
+        args: ["--version"]
         github_repo: prometheus/prometheus
 
       - name: alertmanager
         container: alertmanager
         executable: alertmanager
+        args: ["--version"]
         github_repo: prometheus/alertmanager
 
       - name: node-exporter
         container: node_exporter
         executable: /bin/node_exporter
+        args: ["--version"]
         github_repo: prometheus/node_exporter
 
       - name: blackbox-exporter
         container: blackbox_exporter
         executable: /bin/blackbox_exporter
+        args: ["--version"]
         github_repo: prometheus/blackbox_exporter
+
+  pre_tasks:
+
+    # -------------------------------------------------------
+    # LOAD EXISTING SEMAPHORE SECRETS
+    # -------------------------------------------------------
+
+    - name: Load MariaDB and Alertmanager secrets
+      ansible.builtin.include_vars:
+        file: /var/lib/semaphore/.secrets.yml
+      no_log: true
+
+    - name: Verify required configuration variables exist
+      ansible.builtin.assert:
+        that:
+          - mariadb_host is defined
+          - mariadb_user is defined
+          - mariadb_password is defined
+          - mariadb_db is defined
+          - alertmanager_url is defined
+        fail_msg: "Required MariaDB or Alertmanager configuration is missing."
+        quiet: true
 
   tasks:
 
-    - name: Get installed application versions
+    - name: Get installed Docker application versions
       ansible.builtin.command:
-        argv: >-
-          {{
-            ['docker', 'exec', item.container, item.executable]
-            + (['-v'] if item.name == 'grafana'
-               else ['version'] if item.name == 'semaphore'
-               else ['--version'])
-          }}
+        argv: "{{ ['docker', 'exec', item.container, item.executable] + item.args }}"
       loop: "{{ docker_apps }}"
       loop_control:
         label: "{{ item.name }}"
       register: installed_results
       changed_when: false
+
+
+    - name: Extract installed application versions
+      ansible.builtin.set_fact:
+        installed_versions: >-
+          {{
+            (installed_versions | default([]))
+            +
+            [{
+              'name': item.item.name,
+              'version': (
+                item.stdout_lines[0]
+                | regex_findall('[0-9]+[.][0-9]+[.][0-9]+')
+                | first
+                | default('')
+              )
+            }]
+          }}
+      loop: "{{ installed_results.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+
+    - name: Verify installed versions were extracted
+      ansible.builtin.assert:
+        that:
+          - item.version is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+        fail_msg: "Could not extract installed version for {{ item.name }}"
+        success_msg: "{{ item.name }} installed version: {{ item.version }}"
+      loop: "{{ installed_versions }}"
+      loop_control:
+        label: "{{ item.name }}"
+
 
     - name: Get latest GitHub releases
       ansible.builtin.uri:
@@ -67,6 +118,7 @@
           Accept: application/vnd.github+json
         return_content: true
         timeout: 30
+        status_code: 200
       loop: "{{ docker_apps }}"
       loop_control:
         label: "{{ item.name }}"
@@ -76,54 +128,71 @@
       delay: 5
       until: latest_results is succeeded
 
-    - name: Build application version results
+
+    - name: Extract latest GitHub release versions
+      ansible.builtin.set_fact:
+        latest_versions: >-
+          {{
+            (latest_versions | default([]))
+            +
+            [{
+              'name': item.item.name,
+              'version': (
+                item.json.tag_name
+                | regex_replace('^v', '')
+              )
+            }]
+          }}
+      loop: "{{ latest_results.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+
+    - name: Verify latest release versions
+      ansible.builtin.assert:
+        that:
+          - item.version is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+        fail_msg: "Unexpected latest release version for {{ item.name }}: {{ item.version }}"
+        success_msg: "{{ item.name }} latest release: {{ item.version }}"
+      loop: "{{ latest_versions }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+
+    - name: Build application version comparison
       ansible.builtin.set_fact:
         app_results: >-
           {{
             (app_results | default([]))
-            + [{
-                'name': item.name,
-                'installed': installed_version,
-                'latest': latest_version,
-                'outdated': latest_version is version(installed_version, '>')
-              }]
-          }}
-      vars:
-        installed_output: >-
-          {{
-            installed_results.results[app_index].stdout
-            ~ ' '
-            ~ installed_results.results[app_index].stderr
-          }}
-        installed_version: >-
-          {{
-            (
-              installed_output
-              | regex_findall('(?:^v|version\s+)([0-9]+\.[0-9]+\.[0-9]+)', multiline=True)
-            ) | first
-          }}
-        latest_version: >-
-          {{
-            latest_results.results[app_index].json.tag_name
-            | regex_replace('^v', '')
+            +
+            [{
+              'name': item.name,
+              'installed': installed_versions[app_index].version,
+              'latest': latest_versions[app_index].version,
+              'outdated': (
+                latest_versions[app_index].version
+                is version(installed_versions[app_index].version, '>')
+              )
+            }]
           }}
       loop: "{{ docker_apps }}"
       loop_control:
         index_var: app_index
         label: "{{ item.name }}"
 
-    - name: Display version comparison
+
+    - name: Display application version comparisons
       ansible.builtin.debug:
-        msg: >-
-          {{ item.name }}:
-          Installed={{ item.installed }},
-          Latest={{ item.latest }},
-          Outdated={{ item.outdated }}
+        msg:
+          application: "{{ item.name }}"
+          installed_version: "{{ item.installed }}"
+          latest_version: "{{ item.latest }}"
+          update_available: "{{ item.outdated }}"
       loop: "{{ app_results }}"
       loop_control:
         label: "{{ item.name }}"
 
-    - name: Store installed versions in MariaDB
+    - name: Store installed application versions in MariaDB
       community.mysql.mysql_query:
         login_host: "{{ mariadb_host }}"
         login_user: "{{ mariadb_user }}"
@@ -142,7 +211,8 @@
         label: "{{ item.name }}"
       no_log: true
 
-    - name: Store latest versions in MariaDB
+
+    - name: Store latest application versions in MariaDB
       community.mysql.mysql_query:
         login_host: "{{ mariadb_host }}"
         login_user: "{{ mariadb_user }}"
@@ -160,11 +230,14 @@
         label: "{{ item.name }}"
       no_log: true
 
-    - name: Send outdated application alerts
+
+    - name: Send Alertmanager alerts for outdated applications
       ansible.builtin.uri:
         url: "{{ alertmanager_url }}/api/v2/alerts"
         method: POST
         body_format: json
+        headers:
+          Content-Type: application/json
         body:
           - labels:
               alertname: DockerApplicationOutdated
@@ -173,23 +246,44 @@
               application: "{{ item.name }}"
             annotations:
               summary: "{{ item.name }} update available"
-              description: >-
-                Installed version: {{ item.installed }}.
-                Latest release: {{ item.latest }}.
-                Review release notes and update manually.
+              description: |
+                Application: {{ item.name }}
+                Docker Host: {{ inventory_hostname }}
+
+                Installed version: {{ item.installed }}
+                Latest version: {{ item.latest }}
+
+                A newer application release is available.
+
+                Manual update required.
+
+                To update:
+                1. Log in to Docker Pi Host.
+                2. Review the application's release notes.
+                3. Back up the application's persistent data.
+                4. Update the appropriate Docker Compose project.
+                5. Verify the application is working.
+                6. Run this Semaphore version-checking playbook again.
+
+                No automatic upgrade has been performed.
             startsAt: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
             endsAt: "{{ (now(utc=true) + timedelta(days=2)).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
         status_code: 200
+        timeout: 30
       loop: "{{ app_results }}"
       loop_control:
         label: "{{ item.name }}"
       when: item.outdated | bool
+      changed_when: false
 
-    - name: Resolve alerts for up-to-date applications
+
+    - name: Resolve Alertmanager alerts for current applications
       ansible.builtin.uri:
         url: "{{ alertmanager_url }}/api/v2/alerts"
         method: POST
         body_format: json
+        headers:
+          Content-Type: application/json
         body:
           - labels:
               alertname: DockerApplicationOutdated
@@ -198,9 +292,32 @@
               application: "{{ item.name }}"
             annotations:
               summary: "{{ item.name }} is up to date"
+              description: |
+                Application: {{ item.name }}
+                Docker Host: {{ inventory_hostname }}
+
+                Installed version: {{ item.installed }}
+                Latest version: {{ item.latest }}
+
+                The application is up to date.
+            startsAt: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
             endsAt: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
         status_code: 200
+        timeout: 30
       loop: "{{ app_results }}"
       loop_control:
         label: "{{ item.name }}"
-      when: not item.outdated | bool
+      when: not (item.outdated | bool)
+      changed_when: false
+
+    - name: Display final monitoring summary
+      ansible.builtin.debug:
+        msg:
+          - "Docker application version monitoring completed."
+          - "Docker Host: {{ inventory_hostname }}"
+          - "Applications checked: {{ app_results | length }}"
+          - "Updates available: {{ app_results | selectattr('outdated', 'equalto', true) | list | length }}"
+          - "Installed versions recorded in MariaDB."
+          - "Latest versions recorded in MariaDB."
+          - "Alertmanager notifications processed."
+          - "No Docker containers were upgraded or restarted."
