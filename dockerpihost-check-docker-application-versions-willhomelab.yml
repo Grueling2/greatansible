@@ -46,10 +46,6 @@
 
   pre_tasks:
 
-    # -------------------------------------------------------
-    # LOAD EXISTING SEMAPHORE SECRETS
-    # -------------------------------------------------------
-
     - name: Load MariaDB and Alertmanager secrets
       ansible.builtin.include_vars:
         file: /var/lib/semaphore/.secrets.yml
